@@ -64,13 +64,13 @@ def _field(brief: str, *names: str) -> str:
 
 
 def _brief_context(brief: str) -> dict[str, str]:
+    
     return {
-        "brand": _field(brief, "brand", "company") or "the brand",
-        "product": _field(brief, "product", "offer", "service") or "the offer",
-        "audience": _field(brief, "audience", "target", "customer") or "the target audience",
-        "goal": _field(brief, "goal", "objective") or "build awareness and demand",
-        "tone": _field(brief, "tone", "voice") or "clear, memorable, and useful",
-        "constraints": _field(brief, "constraints", "notes") or "keep it practical",
+        "brand": brief["company"],
+        "campaign":brief["campaign"],
+        "audience": brief["audience"],
+        "goal": brief["goal"],
+        "tone": brief["tone"],
     }
 
 
@@ -253,23 +253,31 @@ def _fallback_ideas(brief: str, warning: str = "") -> dict[str, Any]:
 
 
 def _format_ideas(payload: dict[str, Any]) -> str:
-    parts = []
-    if payload.get("warning"):
-        parts.append(f"WARNING: {payload['warning']}")
+    ideas = []
     for idea in payload.get("ideas", []):
-        channels = ", ".join(idea.get("channels", []))
-        parts.append(
-            " | ".join(
-                [
-                    f"IDEA: {idea.get('name', '')}",
-                    f"THEME: {idea.get('theme', '')}",
-                    f"HOOK: {idea.get('hook', '')}",
-                    f"CHANNELS: {channels}",
-                    f"ACTIVATION: {idea.get('activation', '')}",
-                ]
-            )
+        channels = idea.get("channels", [])
+        ideas.append(
+            {
+                "name": idea.get("name", ""),
+                "theme": idea.get("theme", ""),
+                "hook": idea.get("hook", ""),
+                "channels": channels if isinstance(channels, list) else [channels],
+                "activation": idea.get("activation", ""),
+            }
         )
-    return "\n".join(parts)
+
+    result = {
+        "brand": payload.get("brand", ""),
+        "campaign": payload.get("brief", {}).get("campaign", ""),
+        "audience": payload.get("brief", {}).get("audience", ""),
+        "goal": payload.get("brief", {}).get("goal", ""),
+        "tone": payload.get("brief", {}).get("tone", ""),
+        "ideas": ideas,
+        "message": payload.get("warning", "new campign ideas generated"),  
+        "reused": False,                           
+    }
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 def _extract_json_object(text: str) -> Any:
@@ -321,7 +329,21 @@ def _ideas_from_text(text: str) -> list[dict[str, Any]]:
     return ideas
 
 
-def _ollama_ideas(brief: str) -> dict[str, Any] | None:
+def _ollama_ideas(brief: dict|str) -> dict[str, Any] | None:
+    if isinstance(brief, str):
+        brief = json.loads(brief)
+
+    campignBrief = {
+        "brand": brief["company"],
+        "campaign-title": brief["campaign"],
+        "audience": brief["audience"],
+        "goal": brief["goal"],
+        "tone": brief["tone"],
+    }
+    if brief["context"]:
+        companyContext=brief["context"]
+    else:
+        companyContext = f"browse the internet about {brief.company} for more context"
     try:
         payload = {
             "model": CAMPAIGN_IDEAS_MODEL,
@@ -341,14 +363,17 @@ def _ollama_ideas(brief: str) -> dict[str, Any] | None:
                 {
                     "role": "user",
                     "content": (
-                        "Brief:\n"
-                        f"{brief}\n\n"
+                        "Brief of this particular campign:\n"
+                        f"{campignBrief}\n\n"
+                        "some background context about the company in general:\n"
+                        f"{companyContext}\n\n"
                         "For each idea include name, theme, hook, channels, and activation."
                     ),
                 },
             ],
             "options": {"temperature": 0.8},
         }
+        
         request = urllib.request.Request(
             f"{OLLAMA_BASE_URL}/api/chat",
             data=json.dumps(payload).encode("utf-8"),
@@ -415,10 +440,10 @@ def _load_campaign_store() -> dict[str, Any]:
 
 
 def _concept_key(brief: dict[str, str]) -> str:
-    product = brief.get("product", "").strip()
+    product = brief.get("campaign", "").strip()
     goal = brief.get("goal", "").strip()
     if product and goal:
-        return f"{product} - {goal}"
+        return f"{product}"
     if product:
         return product
     return "concept-idea"
@@ -452,15 +477,17 @@ def _store_campaign_result(payload: dict[str, Any]) -> str:
             }
         )
 
-    store[brand] = {
-        concept: {
-            "theme": themes[0] if len(themes) == 1 else themes,
-            "ideas": ideas,
-            "audience": brief.get("audience", ""),
-            "tone": brief.get("tone", ""),
-            "hooks": hooks,
-            "generated_time": generated_time,
-        }
+    if brand not in store or not isinstance(store[brand], dict):
+        store[brand] = {}
+
+    store[brand][concept] = {
+        "theme": themes[0] if len(themes) == 1 else themes,
+        "ideas": ideas,
+        "audience": brief.get("audience", ""),
+        "tone": brief.get("tone", ""),
+        "goal": brief.get("goal", ""),
+        "hooks": hooks,
+        "generated_time": generated_time,
     }
 
     directory = os.path.dirname(CAMPAIGN_IDEAS_STORE_PATH)
@@ -475,50 +502,57 @@ def _store_campaign_result(payload: dict[str, Any]) -> str:
     return CAMPAIGN_IDEAS_STORE_PATH
 
 
-def _find_existing_campaign_result(brief: str) -> str | None:
+def _find_existing_campaign_result(brief: dict) -> str | None:
     store = _load_campaign_store()
     context = _brief_context(brief)
     brand_record = store.get(context["brand"])
     if not isinstance(brand_record, dict) or not brand_record:
         return None
 
-    concept = _concept_key(context)
+    concept = brief["campaign"]
     record = brand_record.get(concept)
-    if (
-        not isinstance(record, dict)
-        or record.get("audience") != context["audience"]
-        or record.get("tone") != context["tone"]
-    ):
+    if not isinstance(record, dict):
         return None
 
-    parts = ["WARNING: Reused stored campaign concepts for this brand."]
+    ideas = []
     for idea in record.get("ideas", [])[:CAMPAIGN_IDEA_COUNT]:
-        parts.append(
-            " | ".join(
-                [
-                    f"IDEA: {idea.get('name', concept)}",
-                    f"THEME: {idea.get('theme', record.get('theme', ''))}",
-                    f"HOOK: {idea.get('hook', '')}",
-                    f"CHANNELS: {', '.join(idea.get('channels', []))}",
-                    f"ACTIVATION: {idea.get('activation', '')}",
-                ]
-            )
-        )
-    return "\n".join(parts)
+        channels = idea.get("channels", [])
+        ideas.append({
+            "name": idea.get("name", concept),
+            "theme": idea.get("theme", record.get("theme", "")),
+            "hook": idea.get("hook", ""),
+            "channels": channels if isinstance(channels, list) else [channels],
+            "activation": idea.get("activation", ""),
+        })
 
+    result = {
+        "brand": context["brand"],
+        "campaign": concept,
+        "ideas": ideas,
+        "message": "Reused stored campaign concepts for this brand.", 
+        "reused": True,                                               
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
-def generate_campaign_ideas(brief: str) -> str:
-    brief = " ".join(str(brief).split())
-    if not brief:
-        return "error: campaign brief is empty"
+def generate_campaign_ideas(brief: str, force_refresh: bool = False) -> str:
+    data = json.loads(brief)
+    if not data:
+        return json.dumps({
+            "error": "campaign brief is empty",
+            "warning": None,   # always present
+            "reused": False,   # always present
+        })
 
-    existing = _find_existing_campaign_result(brief)
-    if existing:
-        return f"{existing}\nREUSED: {CAMPAIGN_IDEAS_STORE_PATH}"
+    if not force_refresh:
+        existing = _find_existing_campaign_result(data)
+        if existing:
+            return existing
 
-    payload = _ollama_ideas(brief) or _fallback_ideas(brief)
+    payload = _ollama_ideas(brief)
     store_path = _store_campaign_result(payload)
-    return f"{_format_ideas(payload)}\nSTORED: {store_path}"
+    result = json.loads(_format_ideas(payload))
+    result["stored"] = store_path
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 @agent.on_event("startup")
@@ -530,7 +564,9 @@ async def startup(ctx: Context):
 @agent.on_query(model=CampaignIdeasRequest, replies={CampaignIdeasResponse})
 async def handle_campaign_ideas(ctx: Context, sender: str, msg: CampaignIdeasRequest):
     ctx.logger.info("Campaign request from %s: %s", sender, msg.brief)
+    
     result = generate_campaign_ideas(msg.brief)
+    
     await ctx.send(sender, CampaignIdeasResponse(result=result))
 
 
